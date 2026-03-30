@@ -1,0 +1,12 @@
+{
+  "name": "docker-guard",
+  "version": "1.0.0",
+  "description": "Docker quality and safety - Dockerfile best practices, compose validation, dangerous command blocking",
+  "author": {
+    "name": "Matt Hesketh",
+    "email": "matt@heskethwebdesign.co.uk"
+  },
+  "repository": "https://github.com/wrxck/docker-guard",
+  "license": "MIT",
+  "keywords": ["docker", "dockerfile", "compose", "security", "healthcheck", "best-practices"]
+}
