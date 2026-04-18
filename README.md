@@ -1,5 +1,7 @@
 # docker-guard
 
+[![CI](https://github.com/wrxck/docker-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/wrxck/docker-guard/actions/workflows/ci.yml)
+
 Docker quality and safety enforcement for Claude Code sessions.
 
 ## What it checks
