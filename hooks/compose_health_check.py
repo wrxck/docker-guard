@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Claude Code PostToolUse hook for Edit|Write.
+Claude Code PostToolUse hook for Edit|Write|MultiEdit.
 Validates docker-compose files for:
 - Missing healthcheck on services
 - depends_on without condition: service_healthy
@@ -10,106 +10,111 @@ Validates docker-compose files for:
 """
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
 
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
 
 def is_compose_file(file_path: str) -> bool:
-    """check if file is a docker-compose file"""
     name = Path(file_path).name
     return bool(re.match(r'^(docker-)?compose.*\.ya?ml$', name))
 
 
-def parse_services(content: str) -> dict[str, dict]:
-    """basic YAML service block parser — extracts service names and their content blocks.
-    not a full YAML parser, but sufficient for detecting presence of keys."""
-    services = {}
-    in_services = False
-    current_service = None
-    current_indent = 0
-    service_lines = []
-
-    for line in content.split('\n'):
-        stripped = line.strip()
-
-        # detect services: top-level key
-        if re.match(r'^services\s*:', stripped):
-            in_services = True
-            continue
-
-        if not in_services:
-            continue
-
-        # detect top-level key (not indented at services level) — end of services block
-        if stripped and not line.startswith(' ') and not line.startswith('\t') and ':' in stripped:
-            if current_service:
-                services[current_service] = '\n'.join(service_lines)
-            break
-
-        # detect service name (indented once under services)
-        service_match = re.match(r'^  (\w[\w.-]*)\s*:', line)
-        if service_match and not stripped.startswith('#'):
-            if current_service:
-                services[current_service] = '\n'.join(service_lines)
-            current_service = service_match.group(1)
-            service_lines = [line]
-            current_indent = len(line) - len(line.lstrip())
-            continue
-
-        if current_service:
-            service_lines.append(line)
-
-    # capture last service
-    if current_service:
-        services[current_service] = '\n'.join(service_lines)
-
+def _iter_services(doc) -> dict:
+    if not isinstance(doc, dict):
+        return {}
+    services = doc.get('services')
+    if not isinstance(services, dict):
+        return {}
     return services
 
 
-def check_compose(content: str) -> list[str]:
-    """check docker-compose for quality issues"""
+def _has_key(mapping, key: str) -> bool:
+    return isinstance(mapping, dict) and key in mapping
+
+
+def _depends_missing_condition(service: dict) -> bool:
+    deps = service.get('depends_on')
+    if deps is None:
+        return False
+    if isinstance(deps, list):
+        return len(deps) > 0
+    if isinstance(deps, dict):
+        for entry in deps.values():
+            if not isinstance(entry, dict) or 'condition' not in entry:
+                return True
+    return False
+
+
+def _has_resource_limits(service: dict) -> bool:
+    if 'mem_limit' in service or 'memswap_limit' in service:
+        return True
+    deploy = service.get('deploy')
+    if isinstance(deploy, dict):
+        resources = deploy.get('resources')
+        if isinstance(resources, dict):
+            limits = resources.get('limits')
+            if isinstance(limits, dict) and limits:
+                return True
+    return False
+
+
+def check_compose_parsed(doc) -> list[str]:
     issues = []
-
-    services = parse_services(content)
-
+    services = _iter_services(doc)
     if not services:
         return issues
 
-    for name, block in services.items():
-        # check for healthcheck
-        if 'healthcheck:' not in block:
-            issues.append(f'service "{name}": missing healthcheck — Docker cannot determine if the service is healthy')
+    for name, service in services.items():
+        if not isinstance(service, dict):
+            continue
 
-        # check for restart policy
-        if 'restart:' not in block and 'restart_policy:' not in block:
-            issues.append(f'service "{name}": missing restart policy — add "restart: unless-stopped"')
+        if 'healthcheck' not in service:
+            issues.append(f'service "{name}": missing healthcheck - Docker cannot determine if the service is healthy')
 
-        # check depends_on without condition
-        depends_match = re.search(r'depends_on\s*:', block)
-        if depends_match:
-            # check if it's the simple list form (no condition)
-            depends_section = block[depends_match.start():]
-            # look for condition: service_healthy
-            if 'condition:' not in depends_section.split('\n\n')[0]:
-                # simple list form — no health condition
-                if re.search(r'depends_on\s*:\s*\n\s+-\s', depends_section):
-                    issues.append(f'service "{name}": depends_on without "condition: service_healthy" — service may start before dependency is ready')
+        if 'restart' not in service and 'restart_policy' not in service:
+            issues.append(f'service "{name}": missing restart policy - add "restart: unless-stopped"')
 
-        # check for logging config
-        if 'logging:' not in block:
-            issues.append(f'service "{name}": missing logging configuration — consider json-file driver with max-size 10m')
+        if _depends_missing_condition(service):
+            issues.append(f'service "{name}": depends_on without "condition: service_healthy" - service may start before dependency is ready')
 
-        # check for resource limits (deploy.resources.limits)
-        if 'deploy:' not in block or 'limits:' not in block:
-            # only flag if there's no mem_limit either (older compose format)
-            if 'mem_limit:' not in block and 'memswap_limit:' not in block:
-                issues.append(f'service "{name}": no resource limits — consider adding deploy.resources.limits')
+        if 'logging' not in service:
+            issues.append(f'service "{name}": missing logging configuration - consider json-file driver with max-size 10m')
+
+        if not _has_resource_limits(service):
+            issues.append(f'service "{name}": no resource limits - consider adding deploy.resources.limits')
 
     return issues
 
 
+def _read_edits(tool_input: dict) -> str:
+    parts = []
+    new_str = tool_input.get('new_string')
+    if new_str:
+        parts.append(new_str)
+    content = tool_input.get('content')
+    if content:
+        parts.append(content)
+    edits = tool_input.get('edits')
+    if isinstance(edits, list):
+        for edit in edits:
+            ns = edit.get('new_string') if isinstance(edit, dict) else None
+            if ns:
+                parts.append(ns)
+    return '\n'.join(parts)
+
+
 def main():
+    if yaml is None:
+        print('compose_health_check: PyYAML not available, skipping', file=sys.stderr)
+        sys.exit(0)
+
     try:
         input_data = json.load(sys.stdin)
     except json.JSONDecodeError:
@@ -121,23 +126,38 @@ def main():
     if not file_path or not is_compose_file(file_path):
         sys.exit(0)
 
-    content = tool_input.get('new_string', '') or tool_input.get('content', '')
-    if not content:
+    source = None
+    if file_path and os.path.exists(file_path):
+        try:
+            with open(file_path, 'r', encoding='utf-8', errors='replace') as fh:
+                source = fh.read()
+        except OSError:
+            source = None
+
+    if source is None:
+        source = _read_edits(tool_input)
+
+    if not source:
         sys.exit(0)
 
-    issues = check_compose(content)
+    try:
+        doc = yaml.safe_load(source)
+    except yaml.YAMLError:
+        sys.exit(0)
+
+    issues = check_compose_parsed(doc)
 
     if issues:
-        lines = [f'docker-compose quality review for {Path(file_path).name}:']
+        out_lines = [f'docker-compose quality review for {Path(file_path).name}:']
         for issue in issues[:10]:
-            lines.append(f'  - {issue}')
+            out_lines.append(f'  - {issue}')
         if len(issues) > 10:
-            lines.append(f'  ... and {len(issues) - 10} more issues')
+            out_lines.append(f'  ... and {len(issues) - 10} more issues')
 
         output = {
             'hookSpecificOutput': {
                 'hookEventName': 'PostToolUse',
-                'additionalContext': '\n'.join(lines),
+                'additionalContext': '\n'.join(out_lines),
             }
         }
         print(json.dumps(output))
